@@ -5,7 +5,7 @@ import {
   Icon,
   Accessory,
 } from "@kepler-app/plugin-sdk";
-import type { PluginIcon, PluginListItem, PluginQuery } from "@kepler-app/plugin-sdk";
+import type { PluginContext, PluginIcon, PluginListItem, PluginQuery } from "@kepler-app/plugin-sdk";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -70,29 +70,37 @@ function parseVolume(raw: string): number | null {
 
 // ── item builders ────────────────────────────────────────────────────────────
 
-const MAIN_ITEMS: PluginListItem[] = [
-  {
+function buildPowerItem(enabled: boolean | null): PluginListItem {
+  if (enabled === true) {
+    return {
+      id: "turn-off",
+      title: "Turn Klack Off",
+      subtitle: "Disable Klack",
+      icon: Icon.sfSymbol("speaker.slash"),
+      action: Action.appleScript(tell("turn off")),
+    };
+  }
+
+  if (enabled === false) {
+    return {
+      id: "turn-on",
+      title: "Turn Klack On",
+      subtitle: "Enable Klack",
+      icon: Icon.sfSymbol("speaker.wave.3"),
+      action: Action.appleScript(tell("turn on")),
+    };
+  }
+
+  return {
     id: "toggle",
     title: "Toggle Klack",
-    subtitle: "Enable or disable Klack",
+    subtitle: "Unable to determine current status",
     icon: Icon.sfSymbol("power"),
-    accessory: Accessory.badge("Toggle"),
     action: Action.appleScript(tell("toggle")),
-  },
-  {
-    id: "turn-on",
-    title: "Turn Klack On",
-    subtitle: "Enable Klack",
-    icon: Icon.sfSymbol("speaker.wave.3"),
-    action: Action.appleScript(tell("turn on")),
-  },
-  {
-    id: "turn-off",
-    title: "Turn Klack Off",
-    subtitle: "Disable Klack",
-    icon: Icon.sfSymbol("speaker.slash"),
-    action: Action.appleScript(tell("turn off")),
-  },
+  };
+}
+
+const MAIN_ITEMS: PluginListItem[] = [
   {
     id: "wake-up",
     title: "Wake Klack",
@@ -201,21 +209,21 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
       id: "stat-keystrokes",
       title: "Keystrokes",
       icon: Icon.sfSymbol("keyboard"),
-      accessory: Accessory.text(fmtCount(ks)),
+      accessory: Accessory.text(fmtCount(ks), true),
       action: Action.copy(String(ks)),
     },
     {
       id: "stat-dings",
       title: "Dings",
       icon: Icon.sfSymbol("bell"),
-      accessory: Accessory.text(fmtCount(di)),
+      accessory: Accessory.text(fmtCount(di), true),
       action: Action.copy(String(di)),
     },
     {
       id: "stat-clicks",
       title: "Clicks",
       icon: Icon.sfSymbol("computermouse"),
-      accessory: Accessory.text(fmtCount(cl)),
+      accessory: Accessory.text(fmtCount(cl), true),
       action: Action.copy(String(cl)),
     },
   ];
@@ -226,7 +234,7 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
         id: `fav-${s.name.toLowerCase().replace(/ /g, "-")}`,
         title: s.name,
         icon: switchIconForName(s.name),
-        accessory: Accessory.badge(fmtCount(s.count)),
+        accessory: Accessory.badge(fmtCount(s.count), true),
         action: Action.copy(String(s.count)),
       });
     }
@@ -237,7 +245,7 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
 
 // ── routing ──────────────────────────────────────────────────────────────────
 
-function route(query: PluginQuery): PluginListItem[] {
+async function route(query: PluginQuery, ctx: PluginContext): Promise<PluginListItem[]> {
   const raw = query.raw.trim();
 
   const vol = parseVolume(raw);
@@ -262,11 +270,20 @@ function route(query: PluginQuery): PluginListItem[] {
     return filter(VOLUME_ITEMS, raw.replace(/^vol(ume)?\s*/i, ""));
   }
 
-  if (!raw) return [...MAIN_ITEMS, ...SWITCH_ITEMS, ...VOLUME_ITEMS];
+  let enabled: boolean | null = null;
+  try {
+    const status = (await ctx.appleScript.run(tell("current status"))).trim().toLowerCase();
+    enabled = status === "true" ? true : status === "false" ? false : null;
+  } catch {
+    // Use the labelled toggle fallback when Klack status cannot be read.
+  }
+
+  const mainItems = [buildPowerItem(enabled), ...MAIN_ITEMS];
+  if (!raw) return [...mainItems, ...SWITCH_ITEMS, ...VOLUME_ITEMS];
 
   const q = raw.toLowerCase();
   return [
-    ...filter(MAIN_ITEMS, q),
+    ...filter(mainItems, q),
     ...filter(SWITCH_ITEMS, q),
     ...filter(VOLUME_ITEMS, q),
   ];
