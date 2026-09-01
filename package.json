@@ -1,6 +1,6 @@
 {
   "name": "@kepler-app/klack-plugin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "build": "kepler-plugin bundle src/index.ts --out \"$HOME/Library/Application Support/Kepler/Plugins/klack.keplugin\" --assets assets",
