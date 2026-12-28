@@ -5,7 +5,7 @@ import {
   Icon,
   Accessory,
 } from "@kepler-app/plugin-sdk";
-import type { PluginIcon, PluginListItem, PluginQuery } from "@kepler-app/plugin-sdk";
+import type { PluginIcon, PluginListItem, PluginQuery, PluginResultItem, PluginResultRow } from "@kepler-app/plugin-sdk";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -201,21 +201,21 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
       id: "stat-keystrokes",
       title: "Keystrokes",
       icon: Icon.sfSymbol("keyboard"),
-      accessory: Accessory.text(fmtCount(ks)),
+      accessory: Accessory.badge(fmtCount(ks), true),
       action: Action.copy(String(ks)),
     },
     {
       id: "stat-dings",
       title: "Dings",
       icon: Icon.sfSymbol("bell"),
-      accessory: Accessory.text(fmtCount(di)),
+      accessory: Accessory.badge(fmtCount(di), true),
       action: Action.copy(String(di)),
     },
     {
       id: "stat-clicks",
       title: "Clicks",
       icon: Icon.sfSymbol("computermouse"),
-      accessory: Accessory.text(fmtCount(cl)),
+      accessory: Accessory.badge(fmtCount(cl), true),
       action: Action.copy(String(cl)),
     },
   ];
@@ -226,13 +226,94 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
         id: `fav-${s.name.toLowerCase().replace(/ /g, "-")}`,
         title: s.name,
         icon: switchIconForName(s.name),
-        accessory: Accessory.badge(fmtCount(s.count)),
+        accessory: Accessory.badge(fmtCount(s.count), true),
         action: Action.copy(String(s.count)),
       });
     }
   }
 
   return items;
+}
+
+function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
+  if (data.statsEnabled === false || data.hasStatsPermission === false) {
+    return [
+      {
+        id: "stats-status",
+        title: "Stats",
+        rows: buildStatsItems(data).map((item) => ({ type: "list", item })),
+      },
+    ];
+  }
+
+  const ks = Number(data.keystrokes ?? 0);
+  const di = Number(data.dings ?? 0);
+  const cl = Number(data.clicks ?? 0);
+
+  const usageRows: PluginResultRow[] = [
+    {
+      type: "list",
+      item: {
+        id: "stat-keystrokes",
+        title: "Keystrokes",
+        icon: Icon.sfSymbol("keyboard"),
+        accessory: Accessory.badge(fmtCount(ks), true),
+        action: Action.copy(String(ks)),
+      },
+    },
+    {
+      type: "list",
+      item: {
+        id: "stat-dings",
+        title: "Dings",
+        icon: Icon.sfSymbol("bell"),
+        accessory: Accessory.badge(fmtCount(di), true),
+        action: Action.copy(String(di)),
+      },
+    },
+    {
+      type: "list",
+      item: {
+        id: "stat-clicks",
+        title: "Clicks",
+        icon: Icon.sfSymbol("computermouse"),
+        accessory: Accessory.badge(fmtCount(cl), true),
+        action: Action.copy(String(cl)),
+      },
+    },
+  ];
+
+  const sections: PluginResultItem[] = [
+    {
+      id: "total-usage",
+      title: "Total Usage · Tracking since Apr 30, 2026",
+      rows: usageRows,
+    },
+  ];
+
+  const switches = (data.favouriteSwitches ?? [])
+    .map((s) => ({ name: s.name ?? "?", count: Number(s.keystrokes ?? s.count ?? 0) }))
+    .filter((s) => s.count > 0)
+    .sort((a, b) => b.count - a.count);
+
+  if (switches.length > 0) {
+    sections.push({
+      id: "favourite-switches",
+      title: "Favourite Switches",
+      rows: switches.map((s) => ({
+        type: "list",
+        item: {
+          id: `fav-${s.name.toLowerCase().replace(/ /g, "-")}`,
+          title: s.name,
+          icon: switchIconForName(s.name),
+          accessory: Accessory.badge(fmtCount(s.count), true),
+          action: Action.copy(String(s.count)),
+        },
+      })),
+    });
+  }
+
+  return sections;
 }
 
 // ── routing ──────────────────────────────────────────────────────────────────
@@ -298,28 +379,48 @@ export default definePlugin({
       title: "Klack Stats",
       keywords: ["klack", "stats", "statistics", "keystrokes", "dings", "clicks"],
       shortcutPrefix: "ks",
-      async run(_query, ctx) {
+      run: (_query, ctx) => {
+        // Fallback for older Kepler versions or flat list view
+        return ctx.appleScript.run(tell("current stats")).then((stats) => {
+          const data = JSON.parse(stats) as StatsData;
+          return buildStatsItems(data);
+        });
+      },
+      async sectionedResults(_query, ctx) {
         try {
           const stats = await ctx.appleScript.run(tell("current stats"));
           const data = JSON.parse(stats) as StatsData;
-          return buildStatsItems(data);
+          return buildStatsSectionedResults(data);
         } catch (e) {
-          const msg = typeof e === "string" ? e : (e as Error)?.message ?? "Make sure Klack is running and has permissions";
-          const items: PluginListItem[] = [
+          const msg =
+            typeof e === "string" ? e : (e as Error)?.message ?? "Make sure Klack is running and has permissions";
+          const items: PluginResultItem[] = [
             {
               id: "stats-error",
               title: "Could not retrieve stats",
-              subtitle: msg,
-              icon: Icon.sfSymbol("exclamationmark.triangle"),
+              rows: [
+                {
+                  type: "list",
+                  item: {
+                    id: "stats-error-item",
+                    title: "Error",
+                    subtitle: msg,
+                    icon: Icon.sfSymbol("exclamationmark.triangle"),
+                  },
+                },
+              ],
             },
           ];
           if (msg.includes("Automation")) {
-            items.push({
-              id: "open-settings",
-              title: "Open Privacy & Security",
-              subtitle: "Grant Kepler automation permission for Klack in System Settings",
-              icon: Icon.sfSymbol("lock.shield"),
-              action: Action.url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"),
+            items[0].rows.push({
+              type: "list",
+              item: {
+                id: "open-settings",
+                title: "Open Privacy & Security",
+                subtitle: "Grant Kepler automation permission for Klack in System Settings",
+                icon: Icon.sfSymbol("lock.shield"),
+                action: Action.url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"),
+              },
             });
           }
           return items;
