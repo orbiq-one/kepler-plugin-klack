@@ -5,7 +5,7 @@ import {
   Icon,
   Accessory,
 } from "@kepler-app/plugin-sdk";
-import type { PluginIcon, PluginListItem, PluginQuery, PluginResultItem, PluginResultRow } from "@kepler-app/plugin-sdk";
+import type { PluginContext, PluginIcon, PluginListItem, PluginQuery, PluginResultItem, PluginResultRow } from "@kepler-app/plugin-sdk";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
@@ -70,29 +70,37 @@ function parseVolume(raw: string): number | null {
 
 // ── item builders ────────────────────────────────────────────────────────────
 
-const MAIN_ITEMS: PluginListItem[] = [
-  {
+function buildPowerItem(enabled: boolean | null): PluginListItem {
+  if (enabled === true) {
+    return {
+      id: "turn-off",
+      title: "Turn Klack Off",
+      subtitle: "Disable Klack",
+      icon: Icon.sfSymbol("speaker.slash"),
+      action: Action.appleScript(tell("turn off")),
+    };
+  }
+
+  if (enabled === false) {
+    return {
+      id: "turn-on",
+      title: "Turn Klack On",
+      subtitle: "Enable Klack",
+      icon: Icon.sfSymbol("speaker.wave.3"),
+      action: Action.appleScript(tell("turn on")),
+    };
+  }
+
+  return {
     id: "toggle",
     title: "Toggle Klack",
-    subtitle: "Enable or disable Klack",
+    subtitle: "Unable to determine current status",
     icon: Icon.sfSymbol("power"),
-    accessory: Accessory.badge("Toggle"),
     action: Action.appleScript(tell("toggle")),
-  },
-  {
-    id: "turn-on",
-    title: "Turn Klack On",
-    subtitle: "Enable Klack",
-    icon: Icon.sfSymbol("speaker.wave.3"),
-    action: Action.appleScript(tell("turn on")),
-  },
-  {
-    id: "turn-off",
-    title: "Turn Klack Off",
-    subtitle: "Disable Klack",
-    icon: Icon.sfSymbol("speaker.slash"),
-    action: Action.appleScript(tell("turn off")),
-  },
+  };
+}
+
+const MAIN_ITEMS: PluginListItem[] = [
   {
     id: "wake-up",
     title: "Wake Klack",
@@ -318,7 +326,7 @@ function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
 
 // ── routing ──────────────────────────────────────────────────────────────────
 
-function route(query: PluginQuery): PluginListItem[] {
+async function route(query: PluginQuery, ctx: PluginContext): Promise<PluginListItem[]> {
   const raw = query.raw.trim();
 
   const vol = parseVolume(raw);
@@ -343,11 +351,20 @@ function route(query: PluginQuery): PluginListItem[] {
     return filter(VOLUME_ITEMS, raw.replace(/^vol(ume)?\s*/i, ""));
   }
 
-  if (!raw) return [...MAIN_ITEMS, ...SWITCH_ITEMS, ...VOLUME_ITEMS];
+  let enabled: boolean | null = null;
+  try {
+    const status = (await ctx.appleScript.run(tell("current status"))).trim().toLowerCase();
+    enabled = status === "true" ? true : status === "false" ? false : null;
+  } catch {
+    // Use the labelled toggle fallback when Klack status cannot be read.
+  }
+
+  const mainItems = [buildPowerItem(enabled), ...MAIN_ITEMS];
+  if (!raw) return [...mainItems, ...SWITCH_ITEMS, ...VOLUME_ITEMS];
 
   const q = raw.toLowerCase();
   return [
-    ...filter(MAIN_ITEMS, q),
+    ...filter(mainItems, q),
     ...filter(SWITCH_ITEMS, q),
     ...filter(VOLUME_ITEMS, q),
   ];
@@ -379,12 +396,32 @@ export default definePlugin({
       title: "Klack Stats",
       keywords: ["klack", "stats", "statistics", "keystrokes", "dings", "clicks"],
       shortcutPrefix: "ks",
-      run: (_query, ctx) => {
-        // Fallback for older Kepler versions or flat list view
-        return ctx.appleScript.run(tell("current stats")).then((stats) => {
+      async run(_query, ctx) {
+        try {
+          const stats = await ctx.appleScript.run(tell("current stats"));
           const data = JSON.parse(stats) as StatsData;
           return buildStatsItems(data);
-        });
+        } catch (e) {
+          const msg = typeof e === "string" ? e : (e as Error)?.message ?? "Make sure Klack is running and has permissions";
+          const items: PluginListItem[] = [
+            {
+              id: "stats-error",
+              title: "Could not retrieve stats",
+              subtitle: msg,
+              icon: Icon.sfSymbol("exclamationmark.triangle"),
+            },
+          ];
+          if (msg.includes("Automation")) {
+            items.push({
+              id: "open-settings",
+              title: "Open Privacy & Security",
+              subtitle: "Grant Kepler automation permission for Klack in System Settings",
+              icon: Icon.sfSymbol("lock.shield"),
+              action: Action.url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"),
+            });
+          }
+          return items;
+        }
       },
       async sectionedResults(_query, ctx) {
         try {

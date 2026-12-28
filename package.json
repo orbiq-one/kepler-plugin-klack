@@ -1,16 +1,17 @@
 {
   "name": "@kepler-app/klack-plugin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "build": "kepler-plugin bundle src/index.ts --out \"$HOME/Library/Application Support/Kepler/Plugins/klack.keplugin\" --assets assets",
-    "dev": "tsup --watch",
+    "dev": "pnpm run build && chokidar \"src/**/*.ts\" \"assets/**/*\" -c \"pnpm run build\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@kepler-app/plugin-sdk": "0.9.0"
+    "@kepler-app/plugin-sdk": "1.1.0"
   },
   "devDependencies": {
+    "chokidar-cli": "^3.0.0",
     "tsup": "^8.5.1",
     "typescript": "~5.9.3"
   },
