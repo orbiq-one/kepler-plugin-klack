@@ -5,11 +5,30 @@ import {
   Icon,
   Accessory,
 } from "@kepler-app/plugin-sdk";
-import type { PluginContext, PluginIcon, PluginListItem, PluginQuery, PluginResultItem, PluginResultRow } from "@kepler-app/plugin-sdk";
+import type {
+  PluginAction,
+  PluginContext,
+  PluginIcon,
+  PluginListItem,
+  PluginQuery,
+  PluginResultItem,
+  PluginResultRow,
+} from "@kepler-app/plugin-sdk";
 
 // ── constants ────────────────────────────────────────────────────────────────
 
+const KLACK_BUNDLE_ID = "com.henrikruscon.Klack";
+const KLACK_WEBSITE = "https://tryklack.com/";
+const STORAGE_APP_PATH_KEY = "klackAppPath";
+const DEFAULT_APP_PATHS = ["/Applications/Klack.app", "~/Applications/Klack.app"];
+const CLI_TIMEOUT_MS = 5000;
+const DEFAULTS_TIMEOUT_MS = 3000;
+const APPLE_EPOCH_OFFSET = 978307200; // Seconds between Unix epoch (1970) and Apple epoch (2001)
+
+const NONE_SWITCH = "None" as const;
+
 const BRANDS = [
+  { name: "Klack", switches: [{ name: "Aqua Pop", icon: "switches/AquaPop.png" }] },
   { name: "Keychron", switches: [{ name: "Super Red", icon: "switches/SuperRed.png" }] },
   { name: "CherryMX", switches: [{ name: "Japanese Black", icon: "switches/JapaneseBlack.png" }] },
   {
@@ -24,18 +43,168 @@ const BRANDS = [
   { name: "NovelKeys", switches: [{ name: "Cream", icon: "switches/Cream.png" }] },
 ] as const;
 
-const ALL_SWITCHES: { name: string; icon: string | undefined }[] = [
-  { name: "None", icon: undefined },
-  ...BRANDS.flatMap((b) => b.switches.map((s) => ({ name: s.name as string, icon: s.icon as string }))),
+type SwitchEntry = { name: string; brand?: string; icon?: string };
+
+const ALL_SWITCHES: SwitchEntry[] = [
+  { name: NONE_SWITCH },
+  ...BRANDS.flatMap((b) =>
+    b.switches.map((s) => ({ name: s.name as string, brand: b.name as string, icon: s.icon as string })),
+  ),
 ];
 
 const VOLUME_STEPS = Array.from({ length: 21 }, (_, i) => i * 5);
 
-// ── helpers ──────────────────────────────────────────────────────────────────
+const NF = new Intl.NumberFormat("en-US");
 
-function tell(cmd: string): string {
-  return `tell application "Klack" to ${cmd}`;
+// ── errors ───────────────────────────────────────────────────────────────────
+
+type KlackErrorKind = "not-installed" | "needs-update" | "unknown";
+
+class KlackError extends Error {
+  constructor(
+    public readonly kind: KlackErrorKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = "KlackError";
+  }
 }
+
+const ERROR_TITLES: Record<KlackErrorKind, string> = {
+  "not-installed": "Klack is not installed",
+  "needs-update": "Klack needs an update",
+  unknown: "Couldn't reach Klack",
+};
+
+// ── shell / path helpers ─────────────────────────────────────────────────────
+
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
+function quoteExecutable(path: string): string {
+  if (path.startsWith("~/")) {
+    return `"$HOME"/${shellQuote(path.slice(2))}`;
+  }
+  return shellQuote(path);
+}
+
+function appleScriptString(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function klackBinary(appPath: string): string {
+  return `${appPath.replace(/\/+$/, "")}/Contents/MacOS/Klack`;
+}
+
+function klackAction(appPath: string, args: string[]): PluginAction {
+  const cmd = [quoteExecutable(klackBinary(appPath)), ...args.map(shellQuote)].join(" ");
+  return Action.appleScript(`do shell script ${appleScriptString(cmd)}`);
+}
+
+// ── klack cli ────────────────────────────────────────────────────────────────
+
+async function hasCli(ctx: PluginContext, appPath: string): Promise<boolean> {
+  const res = await ctx.process.exec({
+    executable: "/usr/bin/defaults",
+    arguments: ["read", `${appPath}/Contents/Info`, "CFBundleShortVersionString"],
+    timeoutMs: DEFAULTS_TIMEOUT_MS,
+  });
+  if (res.exitCode !== 0) return false;
+  const [major, minor = 0] = res.stdout.trim().split(".").map(Number);
+  return major > 2 || (major === 2 && minor >= 3);
+}
+
+async function appExists(ctx: PluginContext, appPath: string): Promise<boolean> {
+  const res = await ctx.process.exec({
+    executable: "/bin/test",
+    arguments: ["-x", klackBinary(appPath)],
+    timeoutMs: DEFAULTS_TIMEOUT_MS,
+  });
+  return res.exitCode === 0;
+}
+
+async function findKlackApp(ctx: PluginContext): Promise<string> {
+  const cached = ctx.storage.get<string>(STORAGE_APP_PATH_KEY);
+  if (cached && (await appExists(ctx, cached)) && (await hasCli(ctx, cached))) {
+    return cached;
+  }
+
+  const candidates = new Set<string>(DEFAULT_APP_PATHS);
+  try {
+    const res = await ctx.process.exec({
+      executable: "/usr/bin/mdfind",
+      arguments: [`kMDItemCFBundleIdentifier == '${KLACK_BUNDLE_ID}'`],
+      timeoutMs: DEFAULTS_TIMEOUT_MS,
+    });
+    if (res.exitCode === 0) {
+      for (const line of res.stdout.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed) candidates.add(trimmed);
+      }
+    }
+  } catch {
+    // Fall back to default paths if Spotlight lookup fails.
+  }
+
+  let foundAny = false;
+  for (const candidate of candidates) {
+    if (!(await appExists(ctx, candidate))) continue;
+    foundAny = true;
+    if (await hasCli(ctx, candidate)) {
+      ctx.storage.set(STORAGE_APP_PATH_KEY, candidate);
+      return candidate;
+    }
+  }
+
+  if (foundAny) {
+    throw new KlackError(
+      "needs-update",
+      "Install Klack 2.3 or later from tryklack.com or the Mac App Store.",
+    );
+  }
+
+  throw new KlackError(
+    "not-installed",
+    "Install Klack from tryklack.com or the Mac App Store to use this plugin.",
+  );
+}
+
+async function runKlack(ctx: PluginContext, appPath: string, args: string[]): Promise<string> {
+  const res = await ctx.process.exec({
+    executable: klackBinary(appPath),
+    arguments: args,
+    timeoutMs: CLI_TIMEOUT_MS,
+  });
+  if (res.exitCode !== 0) {
+    const reason = res.stderr
+      .trim()
+      .split("\n")[0]
+      ?.replace(/^Error:\s*/, "");
+    throw new KlackError("unknown", reason || `Klack exited with code ${res.exitCode}.`);
+  }
+  return res.stdout;
+}
+
+type KlackState = {
+  enabled: boolean;
+  sleeping: boolean;
+  switch: string;
+  volume: number;
+};
+
+async function getState(ctx: PluginContext, appPath: string): Promise<KlackState> {
+  const raw = await runKlack(ctx, appPath, ["status", "--json"]);
+  const parsed = JSON.parse(raw) as Partial<KlackState>;
+  return {
+    enabled: Boolean(parsed.enabled),
+    sleeping: Boolean(parsed.sleeping),
+    switch: typeof parsed.switch === "string" ? parsed.switch : "",
+    volume: typeof parsed.volume === "number" ? parsed.volume : 0,
+  };
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
 
 function volumeLabel(v: number): string {
   if (v === 0) return "Muted";
@@ -68,100 +237,6 @@ function parseVolume(raw: string): number | null {
   return null;
 }
 
-// ── item builders ────────────────────────────────────────────────────────────
-
-function buildPowerItem(enabled: boolean | null): PluginListItem {
-  if (enabled === true) {
-    return {
-      id: "turn-off",
-      title: "Turn Klack Off",
-      subtitle: "Disable Klack",
-      icon: Icon.sfSymbol("speaker.slash"),
-      action: Action.appleScript(tell("turn off")),
-    };
-  }
-
-  if (enabled === false) {
-    return {
-      id: "turn-on",
-      title: "Turn Klack On",
-      subtitle: "Enable Klack",
-      icon: Icon.sfSymbol("speaker.wave.3"),
-      action: Action.appleScript(tell("turn on")),
-    };
-  }
-
-  return {
-    id: "toggle",
-    title: "Toggle Klack",
-    subtitle: "Unable to determine current status",
-    icon: Icon.sfSymbol("power"),
-    action: Action.appleScript(tell("toggle")),
-  };
-}
-
-const MAIN_ITEMS: PluginListItem[] = [
-  {
-    id: "wake-up",
-    title: "Wake Klack",
-    subtitle: "Wake Klack from sleep",
-    icon: Icon.sfSymbol("moon.zzz"),
-    action: Action.appleScript(tell("wake up")),
-  },
-  {
-    id: "vol-soft",
-    title: "Set Volume to Soft",
-    subtitle: "30%",
-    icon: Icon.sfSymbol("speaker.wave.1"),
-    action: Action.appleScript(tell("volume 30")),
-  },
-  {
-    id: "vol-balanced",
-    title: "Set Volume to Balanced",
-    subtitle: "60%",
-    icon: Icon.sfSymbol("speaker.wave.2"),
-    action: Action.appleScript(tell("volume 60")),
-  },
-  {
-    id: "vol-loud",
-    title: "Set Volume to Loud",
-    subtitle: "90%",
-    icon: Icon.sfSymbol("speaker.wave.3"),
-    action: Action.appleScript(tell("volume 90")),
-  },
-];
-
-const SWITCH_ITEMS: PluginListItem[] = ALL_SWITCHES.map((s) => ({
-  id: `switch-${s.name.toLowerCase().replace(/ /g, "-")}`,
-  title: s.name === "None" ? "No Switch" : s.name,
-  subtitle: s.name === "None" ? "Disable switch sounds" : "Set as active switch",
-  icon: s.icon ? Icon.asset(s.icon) : Icon.sfSymbol("xmark.circle"),
-  action: Action.appleScript(tell(`switch ${s.name.toLowerCase()}`)),
-}));
-
-const VOLUME_ITEMS: PluginListItem[] = VOLUME_STEPS.map((v) => {
-  const label = volumeLabel(v);
-  return {
-    id: `volume-${v}`,
-    title: `${v}%`,
-    subtitle: label || undefined,
-    icon: Icon.sfSymbol(speakerIcon(v)),
-    action: Action.appleScript(tell(`volume ${v}`)),
-  };
-});
-
-// ── stats ────────────────────────────────────────────────────────────────────
-
-type StatsData = {
-  statsEnabled?: boolean;
-  hasStatsPermission?: boolean;
-  keystrokes?: number;
-  dings?: number;
-  clicks?: number;
-  favouriteSwitches?: Array<{ name?: string; keystrokes?: number; count?: number }>;
-};
-
-const NF = new Intl.NumberFormat("en-US");
 function fmtCount(n: number): string {
   return n === 0 ? "—" : NF.format(n);
 }
@@ -171,15 +246,208 @@ function switchIconForName(name: string): PluginIcon {
   return s?.icon ? Icon.asset(s.icon) : Icon.sfSymbol("keyboard");
 }
 
-function buildStatsItems(data: StatsData): PluginListItem[] {
+function toErrorItem(err: unknown): PluginListItem {
+  const klackErr =
+    err instanceof KlackError
+      ? err
+      : new KlackError("unknown", err instanceof Error ? err.message : String(err));
+
+  return {
+    id: `klack-error-${klackErr.kind}`,
+    title: ERROR_TITLES[klackErr.kind],
+    subtitle: klackErr.message,
+    icon: Icon.sfSymbol("exclamationmark.triangle"),
+    action:
+      klackErr.kind === "not-installed" || klackErr.kind === "needs-update"
+        ? Action.url(KLACK_WEBSITE)
+        : undefined,
+  };
+}
+
+// ── item builders ────────────────────────────────────────────────────────────
+
+function buildMainItems(appPath: string, state: KlackState | null): PluginListItem[] {
+  const items: PluginListItem[] = [];
+
+  if (state?.enabled === true) {
+    items.push({
+      id: "turn-off",
+      title: "Turn Klack Off",
+      subtitle: "Disable Klack",
+      icon: Icon.sfSymbol("speaker.slash"),
+      action: klackAction(appPath, ["off"]),
+    });
+  } else if (state?.enabled === false) {
+    items.push({
+      id: "turn-on",
+      title: "Turn Klack On",
+      subtitle: "Enable Klack",
+      icon: Icon.sfSymbol("speaker.wave.3"),
+      action: klackAction(appPath, ["on"]),
+    });
+  } else {
+    items.push({
+      id: "toggle",
+      title: "Toggle Klack",
+      subtitle: "Toggle Klack on or off",
+      icon: Icon.sfSymbol("power"),
+      action: klackAction(appPath, ["toggle"]),
+    });
+  }
+
+  if (state?.sleeping === true) {
+    items.push({
+      id: "wake-up",
+      title: "Wake Klack",
+      subtitle: "Wake Klack from sleep",
+      icon: Icon.sfSymbol("moon.zzz"),
+      action: klackAction(appPath, ["wake"]),
+    });
+  } else if (state?.sleeping === false) {
+    items.push({
+      id: "sleep",
+      title: "Sleep Klack",
+      subtitle: "Put Klack to sleep",
+      icon: Icon.sfSymbol("moon.zzz"),
+      action: klackAction(appPath, ["sleep"]),
+    });
+  } else {
+    items.push(
+      {
+        id: "sleep",
+        title: "Sleep Klack",
+        subtitle: "Put Klack to sleep",
+        icon: Icon.sfSymbol("moon.zzz"),
+        action: klackAction(appPath, ["sleep"]),
+      },
+      {
+        id: "wake-up",
+        title: "Wake Klack",
+        subtitle: "Wake Klack from sleep",
+        icon: Icon.sfSymbol("moon.zzz"),
+        action: klackAction(appPath, ["wake"]),
+      },
+    );
+  }
+
+  items.push(
+    {
+      id: "vol-soft",
+      title: "Set Volume to Soft",
+      subtitle: "30%",
+      icon: Icon.sfSymbol("speaker.wave.1"),
+      accessory: state?.volume === 30 ? Accessory.badge("Current", true) : undefined,
+      action: klackAction(appPath, ["volume", "30"]),
+    },
+    {
+      id: "vol-balanced",
+      title: "Set Volume to Balanced",
+      subtitle: "60%",
+      icon: Icon.sfSymbol("speaker.wave.2"),
+      accessory: state?.volume === 60 ? Accessory.badge("Current", true) : undefined,
+      action: klackAction(appPath, ["volume", "60"]),
+    },
+    {
+      id: "vol-loud",
+      title: "Set Volume to Loud",
+      subtitle: "90%",
+      icon: Icon.sfSymbol("speaker.wave.3"),
+      accessory: state?.volume === 90 ? Accessory.badge("Current", true) : undefined,
+      action: klackAction(appPath, ["volume", "90"]),
+    },
+  );
+
+  return items;
+}
+
+function buildSwitchItems(appPath: string, currentSwitch?: string): PluginListItem[] {
+  const current = currentSwitch?.toLowerCase();
+  return ALL_SWITCHES.map((s) => {
+    const isCurrent = Boolean(current) && current === s.name.toLowerCase();
+    return {
+      id: `switch-${s.name.toLowerCase().replace(/ /g, "-")}`,
+      title: s.name === NONE_SWITCH ? "No Switch" : s.name,
+      subtitle: s.brand ? `${s.brand}™` : "Disable switch sounds",
+      icon: s.icon ? Icon.asset(s.icon) : Icon.sfSymbol("xmark.circle"),
+      accessory: isCurrent ? Accessory.badge("Current", true) : undefined,
+      action: klackAction(appPath, ["switch", s.name]),
+    };
+  });
+}
+
+function buildVolumeItems(appPath: string, currentVolume?: number): PluginListItem[] {
+  return VOLUME_STEPS.map((v) => {
+    const label = volumeLabel(v);
+    return {
+      id: `volume-${v}`,
+      title: `${v}%`,
+      subtitle: label || undefined,
+      icon: Icon.sfSymbol(speakerIcon(v)),
+      accessory: currentVolume === v ? Accessory.badge("Current", true) : undefined,
+      action: klackAction(appPath, ["volume", String(v)]),
+    };
+  });
+}
+
+// ── stats ────────────────────────────────────────────────────────────────────
+
+type RawStats = {
+  statsEnabled?: boolean;
+  hasStatsPermission?: boolean;
+  keystrokes?: number;
+  dings?: number;
+  clicks?: number;
+  favouriteSwitches?: Array<{ name?: string; keystrokes?: number; count?: number }>;
+};
+
+type LoadedStats = {
+  appPath: string;
+  data: RawStats;
+  trackingSince?: Date;
+};
+
+// Read defensively — Klack could rename this key in a future version.
+async function readFirstTrackedAt(ctx: PluginContext): Promise<Date | undefined> {
+  try {
+    const res = await ctx.process.exec({
+      executable: "/usr/bin/defaults",
+      arguments: ["read", KLACK_BUNDLE_ID, "localStatsSnapshot"],
+      timeoutMs: DEFAULTS_TIMEOUT_MS,
+    });
+    if (res.exitCode !== 0) return undefined;
+    const obj = JSON.parse(res.stdout) as { firstTrackedAt?: unknown };
+    const appleSeconds = Number(obj.firstTrackedAt);
+    if (!Number.isFinite(appleSeconds)) return undefined;
+    return new Date((appleSeconds + APPLE_EPOCH_OFFSET) * 1000);
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadStats(ctx: PluginContext): Promise<LoadedStats> {
+  const appPath = await findKlackApp(ctx);
+  const [raw, trackingSince] = await Promise.all([
+    runKlack(ctx, appPath, ["stats", "--json"]),
+    readFirstTrackedAt(ctx),
+  ]);
+  return {
+    appPath,
+    data: JSON.parse(raw) as RawStats,
+    trackingSince,
+  };
+}
+
+function buildStatsItems(loaded: LoadedStats): PluginListItem[] {
+  const { appPath, data } = loaded;
+
   if (data.statsEnabled === false) {
     return [
       {
         id: "stats-disabled",
-        title: "Stats are disabled",
-        subtitle: "Enable stats in Klack preferences",
+        title: "Stats tracking is off",
+        subtitle: "Turn on Stats in Klack → Settings → Stats to start collecting data.",
         icon: Icon.sfSymbol("chart.bar.xmark"),
-        action: Action.appleScript(`tell application "Klack" to activate`),
+        action: Action.open(appPath),
       },
     ];
   }
@@ -188,10 +456,10 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
     return [
       {
         id: "stats-no-permission",
-        title: "Stats permission required",
-        subtitle: "Grant permission in Klack preferences",
+        title: "Permission required",
+        subtitle: "Grant Accessibility permission in System Settings → Privacy & Security → Accessibility.",
         icon: Icon.sfSymbol("lock.shield"),
-        action: Action.appleScript(`tell application "Klack" to activate`),
+        action: Action.url("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
       },
     ];
   }
@@ -209,47 +477,47 @@ function buildStatsItems(data: StatsData): PluginListItem[] {
       id: "stat-keystrokes",
       title: "Keystrokes",
       icon: Icon.sfSymbol("keyboard"),
-      accessory: Accessory.badge(fmtCount(ks), true),
+      accessory: Accessory.text(fmtCount(ks), true),
       action: Action.copy(String(ks)),
     },
     {
       id: "stat-dings",
       title: "Dings",
       icon: Icon.sfSymbol("bell"),
-      accessory: Accessory.badge(fmtCount(di), true),
+      accessory: Accessory.text(fmtCount(di), true),
       action: Action.copy(String(di)),
     },
     {
       id: "stat-clicks",
       title: "Clicks",
       icon: Icon.sfSymbol("computermouse"),
-      accessory: Accessory.badge(fmtCount(cl), true),
+      accessory: Accessory.text(fmtCount(cl), true),
       action: Action.copy(String(cl)),
     },
   ];
 
-  if (switches.length > 0) {
-    for (const s of switches) {
-      items.push({
-        id: `fav-${s.name.toLowerCase().replace(/ /g, "-")}`,
-        title: s.name,
-        icon: switchIconForName(s.name),
-        accessory: Accessory.badge(fmtCount(s.count), true),
-        action: Action.copy(String(s.count)),
-      });
-    }
+  for (const s of switches) {
+    items.push({
+      id: `fav-${s.name.toLowerCase().replace(/ /g, "-")}`,
+      title: s.name,
+      icon: switchIconForName(s.name),
+      accessory: Accessory.text(fmtCount(s.count), true),
+      action: Action.copy(String(s.count)),
+    });
   }
 
   return items;
 }
 
-function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
+function buildStatsSectionedResults(loaded: LoadedStats): PluginResultItem[] {
+  const { data, trackingSince } = loaded;
+
   if (data.statsEnabled === false || data.hasStatsPermission === false) {
     return [
       {
         id: "stats-status",
         title: "Stats",
-        rows: buildStatsItems(data).map((item) => ({ type: "list", item })),
+        rows: buildStatsItems(loaded).map((item) => ({ type: "list", item })),
       },
     ];
   }
@@ -265,7 +533,7 @@ function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
         id: "stat-keystrokes",
         title: "Keystrokes",
         icon: Icon.sfSymbol("keyboard"),
-        accessory: Accessory.badge(fmtCount(ks), true),
+        accessory: Accessory.text(fmtCount(ks), true),
         action: Action.copy(String(ks)),
       },
     },
@@ -275,7 +543,7 @@ function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
         id: "stat-dings",
         title: "Dings",
         icon: Icon.sfSymbol("bell"),
-        accessory: Accessory.badge(fmtCount(di), true),
+        accessory: Accessory.text(fmtCount(di), true),
         action: Action.copy(String(di)),
       },
     },
@@ -285,16 +553,24 @@ function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
         id: "stat-clicks",
         title: "Clicks",
         icon: Icon.sfSymbol("computermouse"),
-        accessory: Accessory.badge(fmtCount(cl), true),
+        accessory: Accessory.text(fmtCount(cl), true),
         action: Action.copy(String(cl)),
       },
     },
   ];
 
+  const sinceLabel = trackingSince
+    ? ` · Since ${trackingSince.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      })}`
+    : "";
+
   const sections: PluginResultItem[] = [
     {
       id: "total-usage",
-      title: "Total Usage · Tracking since Apr 30, 2026",
+      title: `Total Usage${sinceLabel}`,
       rows: usageRows,
     },
   ];
@@ -314,7 +590,7 @@ function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
           id: `fav-${s.name.toLowerCase().replace(/ /g, "-")}`,
           title: s.name,
           icon: switchIconForName(s.name),
-          accessory: Accessory.badge(fmtCount(s.count), true),
+          accessory: Accessory.text(fmtCount(s.count), true),
           action: Action.copy(String(s.count)),
         },
       })),
@@ -327,6 +603,13 @@ function buildStatsSectionedResults(data: StatsData): PluginResultItem[] {
 // ── routing ──────────────────────────────────────────────────────────────────
 
 async function route(query: PluginQuery, ctx: PluginContext): Promise<PluginListItem[]> {
+  let appPath: string;
+  try {
+    appPath = await findKlackApp(ctx);
+  } catch (err) {
+    return [toErrorItem(err)];
+  }
+
   const raw = query.raw.trim();
 
   const vol = parseVolume(raw);
@@ -338,35 +621,36 @@ async function route(query: PluginQuery, ctx: PluginContext): Promise<PluginList
         title: `Set Volume to ${vol}%`,
         subtitle: label || undefined,
         icon: Icon.sfSymbol(speakerIcon(vol)),
-        action: Action.appleScript(tell(`volume ${vol}`)),
+        action: klackAction(appPath, ["volume", String(vol)]),
       },
     ];
   }
 
-  if (/^sw(itch)?\s*/i.test(raw)) {
-    return filter(SWITCH_ITEMS, raw.replace(/^sw(itch)?\s*/i, ""));
-  }
-
-  if (/^vol(ume)?\s*/i.test(raw)) {
-    return filter(VOLUME_ITEMS, raw.replace(/^vol(ume)?\s*/i, ""));
-  }
-
-  let enabled: boolean | null = null;
+  let state: KlackState | null = null;
   try {
-    const status = (await ctx.appleScript.run(tell("current status"))).trim().toLowerCase();
-    enabled = status === "true" ? true : status === "false" ? false : null;
+    state = await getState(ctx, appPath);
   } catch {
-    // Use the labelled toggle fallback when Klack status cannot be read.
+    // Fall back to stateless items if reading Klack status fails.
   }
 
-  const mainItems = [buildPowerItem(enabled), ...MAIN_ITEMS];
-  if (!raw) return [...mainItems, ...SWITCH_ITEMS, ...VOLUME_ITEMS];
+  const switchItems = buildSwitchItems(appPath, state?.switch);
+  if (/^sw(itch)?\s*/i.test(raw)) {
+    return filter(switchItems, raw.replace(/^sw(itch)?\s*/i, ""));
+  }
+
+  const volumeItems = buildVolumeItems(appPath, state?.volume);
+  if (/^vol(ume)?\s*/i.test(raw)) {
+    return filter(volumeItems, raw.replace(/^vol(ume)?\s*/i, ""));
+  }
+
+  const mainItems = buildMainItems(appPath, state);
+  if (!raw) return [...mainItems, ...switchItems, ...volumeItems];
 
   const q = raw.toLowerCase();
   return [
     ...filter(mainItems, q),
-    ...filter(SWITCH_ITEMS, q),
-    ...filter(VOLUME_ITEMS, q),
+    ...filter(switchItems, q),
+    ...filter(volumeItems, q),
   ];
 }
 
@@ -376,19 +660,21 @@ export default definePlugin({
   metadata: {
     id: "com.kepler.klack",
     name: "Klack",
-    version: "1.0.0",
+    version: "1.2.0",
     author: "Kepler Team",
-    description: "Control Klack for macOS - toggle sounds, pick a switch, set volume.",
+    description:
+      "Control Klack mechanical keyboard typing sounds on Mac: toggle it, pick a switch sound set, set the volume and view keystroke stats.",
     icon: Icon.asset("icon.png"),
-    permissions: ["appleScript"],
+    permissions: ["process", "appleScript"],
   },
 
   searchModes: [
     Command.search({
       id: "klack",
       title: "Klack",
-      keywords: ["klack", "keyboard", "sound", "typing", "switch", "volume"],
+      keywords: ["klack", "keyboard", "sound", "typing", "switch", "volume", "sleep", "wake"],
       shortcutPrefix: "klack",
+      placeholder: "Search commands, switches, or volume…",
       run: route,
     }),
     Command.search({
@@ -396,71 +682,26 @@ export default definePlugin({
       title: "Klack Stats",
       keywords: ["klack", "stats", "statistics", "keystrokes", "dings", "clicks"],
       shortcutPrefix: "ks",
+      placeholder: "Klack usage statistics",
       async run(_query, ctx) {
         try {
-          const stats = await ctx.appleScript.run(tell("current stats"));
-          const data = JSON.parse(stats) as StatsData;
-          return buildStatsItems(data);
-        } catch (e) {
-          const msg = typeof e === "string" ? e : (e as Error)?.message ?? "Make sure Klack is running and has permissions";
-          const items: PluginListItem[] = [
-            {
-              id: "stats-error",
-              title: "Could not retrieve stats",
-              subtitle: msg,
-              icon: Icon.sfSymbol("exclamationmark.triangle"),
-            },
-          ];
-          if (msg.includes("Automation")) {
-            items.push({
-              id: "open-settings",
-              title: "Open Privacy & Security",
-              subtitle: "Grant Kepler automation permission for Klack in System Settings",
-              icon: Icon.sfSymbol("lock.shield"),
-              action: Action.url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"),
-            });
-          }
-          return items;
+          return buildStatsItems(await loadStats(ctx));
+        } catch (err) {
+          return [toErrorItem(err)];
         }
       },
       async sectionedResults(_query, ctx) {
         try {
-          const stats = await ctx.appleScript.run(tell("current stats"));
-          const data = JSON.parse(stats) as StatsData;
-          return buildStatsSectionedResults(data);
-        } catch (e) {
-          const msg =
-            typeof e === "string" ? e : (e as Error)?.message ?? "Make sure Klack is running and has permissions";
-          const items: PluginResultItem[] = [
+          return buildStatsSectionedResults(await loadStats(ctx));
+        } catch (err) {
+          const item = toErrorItem(err);
+          return [
             {
               id: "stats-error",
-              title: "Could not retrieve stats",
-              rows: [
-                {
-                  type: "list",
-                  item: {
-                    id: "stats-error-item",
-                    title: "Error",
-                    subtitle: msg,
-                    icon: Icon.sfSymbol("exclamationmark.triangle"),
-                  },
-                },
-              ],
+              title: item.title,
+              rows: [{ type: "list", item }],
             },
           ];
-          if (msg.includes("Automation")) {
-            items[0].rows.push({
-              type: "list",
-              item: {
-                id: "open-settings",
-                title: "Open Privacy & Security",
-                subtitle: "Grant Kepler automation permission for Klack in System Settings",
-                icon: Icon.sfSymbol("lock.shield"),
-                action: Action.url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"),
-              },
-            });
-          }
-          return items;
         }
       },
     }),
