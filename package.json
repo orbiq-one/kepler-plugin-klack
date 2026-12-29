@@ -1,11 +1,25 @@
 {
   "name": "@kepler-app/klack-plugin",
-  "version": "1.2.0",
+  "version": "1.2.2",
+  "description": "Control Klack mechanical keyboard typing sounds on Mac from Kepler.",
   "type": "module",
+  "files": [
+    "dist"
+  ],
+  "kepler": {
+    "apiVersion": 1,
+    "manifest": "dist/manifest.json",
+    "entry": "dist/index.js"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "kepler-plugin bundle src/index.ts --out \"$HOME/Library/Application Support/Kepler/Plugins/klack.keplugin\" --assets assets",
-    "dev": "pnpm run build && chokidar \"src/**/*.ts\" \"assets/**/*\" -c \"pnpm run build\"",
-    "typecheck": "tsc --noEmit"
+    "build": "kepler-plugin bundle src/index.ts --out dist --assets assets",
+    "install:local": "kepler-plugin bundle src/index.ts --out \"$HOME/Library/Application Support/Kepler/Plugins/klack.keplugin\" --assets assets",
+    "dev": "pnpm run install:local && chokidar \"src/**/*.ts\" \"assets/**/*\" -c \"pnpm run install:local\"",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "dependencies": {
     "@kepler-app/plugin-sdk": "1.4.0"

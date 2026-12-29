@@ -660,7 +660,7 @@ export default definePlugin({
   metadata: {
     id: "com.kepler.klack",
     name: "Klack",
-    version: "1.2.0",
+    version: "1.2.2",
     author: "Kepler Team",
     description:
       "Control Klack mechanical keyboard typing sounds on Mac: toggle it, pick a switch sound set, set the volume and view keystroke stats.",
